@@ -26,6 +26,9 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 /* 首页 */
 .baby { font-size: 17px; font-weight: 600; }
 .baby-sub { font-size: 12px; color: #999; margin-top: 2px; }
+.baby-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.baby-switch { border: 1px solid #FF8A65; color: #FF8A65; background: none; border-radius: 999px; font-size: 12px; padding: 2px 10px; white-space: nowrap; }
+.baby-bar { display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; font-weight: 600; }
 .status { display: flex; margin-top: 12px; }
 .status-item { flex: 1; text-align: center; }
 .status-item + .status-item { border-left: 1px solid #f0e6dd; }
@@ -157,6 +160,53 @@ function getSettings() {
 }
 function setSettings(s) { localStorage.setItem(SETTINGS_KEY, JSON.stringify(s)); }
 
+// ---------- 宝宝列表 ----------
+// 每条记录、每条疫苗接种记录都用 babyId 归属到某个宝宝；当前选中的宝宝只存在这台设备上，不同步
+const BABIES_KEY = 'br_babies', CUR_KEY = 'br_curBaby', FIRST_BABY = 'B1';
+const sortBabies = (list) => list.slice().sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+function getBabies() {
+  const list = readJSON(BABIES_KEY, []);
+  const ok = Array.isArray(list) ? list.filter((b) => b && b.id) : [];
+  if (ok.length) return ok;
+  // 还没有宝宝列表（老版本只有一个宝宝）：用原来的宝宝信息生成第一个宝宝
+  const st = getSettings();
+  return [{ id: FIRST_BABY, name: st.name || '', gender: st.gender === 'female' ? 'female' : 'male',
+    birthDate: st.birthDate || '', createdAt: st._at || '', updatedAt: st._at || '' }];
+}
+// 保存宝宝列表；同时把排第一的宝宝写到原来的位置，旧版本设备照样能显示
+function writeBabies(list) {
+  const f = sortBabies(list)[0];
+  localStorage.setItem(BABIES_KEY, JSON.stringify(list));
+  setSettings({ name: f.name || '', gender: f.gender, birthDate: f.birthDate || '', _at: f.updatedAt || '' });
+}
+function setBabies(list) { if (Array.isArray(list) && list.length) localStorage.setItem(BABIES_KEY, JSON.stringify(list)); }
+function curBaby() {
+  const list = sortBabies(getBabies());
+  return list.find((b) => b.id === localStorage.getItem(CUR_KEY)) || list[0];
+}
+// 旧数据没有 babyId，一律算第一个宝宝的
+function babyOf(x) { return x.babyId || FIRST_BABY; }
+// 老版本的疫苗接种记录归到第一个宝宝；计划内疫苗的编号加上宝宝前缀，两个宝宝才不会互相覆盖
+function migrateVaccines() {
+  const out = [];
+  let touched = false;
+  getVaccines().forEach((v) => {
+    if (v.babyId) { out.push(v); return; }
+    const nv = Object.assign({}, v, { babyId: FIRST_BABY });
+    if (nv.plan && /^VP-/.test(nv.id)) nv.id = FIRST_BABY + '-' + nv.id;
+    const i = out.findIndex((x) => x.id === nv.id);
+    if (i < 0) out.push(nv); else if (recTime(nv) > recTime(out[i])) out[i] = nv;
+    touched = true;
+  });
+  if (touched) setVaccines(out);
+  const d = getDeleted();
+  let moved = false;
+  Object.keys(d).forEach((id) => {
+    if (/^VP-/.test(id) && !(FIRST_BABY + '-' + id in d)) { d[FIRST_BABY + '-' + id] = d[id]; delete d[id]; moved = true; }
+  });
+  if (moved) setDeleted(d);
+}
+
 // 内存缓存：启动时读一次，之后先改内存再落盘
 let cache = [];
 function upsert(rec) {
@@ -208,12 +258,13 @@ function canonical(state) {
   if (!state) return '';
   const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   return JSON.stringify(sortDeep({ settings: state.settings || {}, records: (state.records || []).slice().sort(byId), deleted: state.deleted || {},
-    vaccines: (state.vaccines || []).slice().sort(byId) }));
+    vaccines: (state.vaccines || []).slice().sort(byId), babies: (state.babies || []).slice().sort(byId) }));
 }
 // 合并规则：每条记录取修改时间较新的版本；删除标记也取较新的，且比记录新才算删除
-// 疫苗接种记录（vaccines）同样按这个规则合并；旧数据没有 vaccines 字段时当作空
-function mergeState(localRecs, localDel, localSettings, remote, now, localVac) {
-  remote = remote || { records: [], deleted: {}, settings: {} };
+// 疫苗接种记录（vaccines）和宝宝（babies）同样按这个规则合并；旧数据没有这些字段时当作空
+function babyTime(b) { return b.updatedAt || ''; }
+function mergeState(localRecs, localDel, localSettings, remote, now, localVac, localBabies) {
+  remote = remote || { records: [], deleted: {}, settings: {}, vaccines: [], babies: [] };
   const byId = {};
   localRecs.forEach((r) => { byId[r.id] = r; });
   remote.records.forEach((r) => {
@@ -233,14 +284,26 @@ function mergeState(localRecs, localDel, localSettings, remote, now, localVac) {
   });
   const vaccines = [];
   Object.keys(vacById).forEach((id) => { if (!((deleted[id] || '') > recTime(vacById[id]))) vaccines.push(vacById[id]); });
+  const bById = {};
+  (localBabies || []).forEach((b) => { if (b && b.id) bById[b.id] = b; });
+  (remote.babies || []).forEach((b) => { if (b && b.id && (!bById[b.id] || babyTime(b) >= babyTime(bById[b.id]))) bById[b.id] = b; });
+  const babies = [];
+  Object.keys(bById).forEach((id) => { if (!((deleted[id] || '') > babyTime(bById[id]))) babies.push(bById[id]); });
   const ls = localSettings || {}, rs = remote.settings || {};
   let settings = (rs._at || '') > (ls._at || '') ? rs : ls;
   if (!rs._at && !ls._at && !(ls.name || ls.birthDate) && (rs.name || rs.birthDate)) settings = rs;
-  const state = { app: 'baby-record', version: 1, updatedAt: new Date(now).toISOString(), settings, records, deleted, vaccines };
+  // 旧版本设备只能改第一个宝宝的信息（存在 settings 里）：比宝宝列表新，就更新到第一个宝宝上
+  const first = sortBabies(babies)[0];
+  if (first && first.id === FIRST_BABY && (settings._at || '') > babyTime(first)) {
+    babies[babies.indexOf(first)] = { id: first.id, name: settings.name || '', gender: settings.gender === 'female' ? 'female' : 'male',
+      birthDate: settings.birthDate || '', createdAt: first.createdAt || settings._at, updatedAt: settings._at };
+  }
+  const state = { app: 'baby-record', version: 1, updatedAt: new Date(now).toISOString(), settings, records, deleted, vaccines, babies };
   // 本地因这次合并产生的变化条数（新增、更新、删除、宝宝信息变化）
-  const before = {}, live = {}, vBefore = {}, vLive = {};
+  const before = {}, live = {}, vBefore = {}, vLive = {}, bBefore = {};
   localRecs.forEach((r) => { before[r.id] = r; });
   (localVac || []).forEach((v) => { if (v && v.id) vBefore[v.id] = v; });
+  (localBabies || []).forEach((b) => { if (b && b.id) bBefore[b.id] = b; });
   records.forEach((r) => { live[r.id] = 1; });
   vaccines.forEach((v) => { vLive[v.id] = 1; });
   let changed = 0;
@@ -248,6 +311,8 @@ function mergeState(localRecs, localDel, localSettings, remote, now, localVac) {
   Object.keys(before).forEach((id) => { if (!live[id]) changed++; });
   vaccines.forEach((v) => { if (vBefore[v.id] !== v) changed++; });
   Object.keys(vBefore).forEach((id) => { if (!vLive[id]) changed++; });
+  babies.forEach((b) => { if (bBefore[b.id] !== b) changed++; });
+  Object.keys(bBefore).forEach((id) => { if (!babies.some((b) => b.id === id)) changed++; });
   if (settings !== ls) changed++;
   return { state, changed };
 }
@@ -289,6 +354,7 @@ async function pushState(cfg, state, sha) {
 function applyState(state) {
   setDeleted(state.deleted);
   setSettings(state.settings);
+  setBabies(state.babies);
   setVaccines(Array.isArray(state.vaccines) ? state.vaccines : []);
   const recs = state.records;
   if (recs.length === cache.length && recs.every((r, i) => r === cache[i])) return Promise.resolve();
@@ -315,7 +381,7 @@ async function sync(manual) {
     await bootP; // 等本地记录读完再合并，避免被读出来的旧数据覆盖
     for (let i = 0; i < 3; i++) {
       const remote = await fetchState(cfg);
-      const merged = mergeState(cache, getDeleted(), getSettings(), remote && remote.state, Date.now(), getVaccines());
+      const merged = mergeState(cache, getDeleted(), getSettings(), remote && remote.state, Date.now(), getVaccines(), getBabies());
       seq = changeSeq;
       await applyState(merged.state);
       if (canonical(merged.state) === canonical(remote && remote.state)) break;
@@ -440,15 +506,18 @@ function summary(rec) {
   }
   return d.label || '事件';
 }
+// 当前宝宝的记录和疫苗接种记录
+function babyRecs() { const id = curBaby().id; return cache.filter((r) => babyOf(r) === id); }
+function babyVaccines() { const id = curBaby().id; return getVaccines().filter((v) => babyOf(v) === id); }
 function lastOf(type) {
   let best = null;
-  cache.forEach((r) => { if (r.type === type && (!best || r.happenedAt > best.happenedAt)) best = r; });
+  babyRecs().forEach((r) => { if (r.type === type && (!best || r.happenedAt > best.happenedAt)) best = r; });
   return best;
 }
 // 进行中的睡眠（还没记醒来）
 function activeSleep() {
   let best = null;
-  cache.forEach((r) => {
+  babyRecs().forEach((r) => {
     if (r.type === 'sleep' && r.data && !r.data.end && (!best || r.happenedAt > best.happenedAt)) best = r;
   });
   return best;
@@ -511,7 +580,7 @@ function openPanel(type, editing) {
   const now = toLocal(new Date());
   const d = (editing && editing.data) || {};
   s = {
-    type, editing: editing || null,
+    type, editing: editing || null, babyId: editing ? babyOf(editing) : curBaby().id,
     date: editing ? editing.happenedAt.slice(0, 10) : now.slice(0, 10),
     time: editing ? editing.happenedAt.slice(11, 16) : now.slice(11, 16),
     note: editing ? (editing.note || '') : '',
@@ -551,7 +620,7 @@ function save() {
     const ed = s.editing;
     if (at < ed.happenedAt) return toast('醒来时间不能早于入睡时间');
     data = Object.assign({}, ed.data, { end: at, durationMin: Math.round((toMs(at) - toMs(ed.happenedAt)) / 60000) });
-    finish(Object.assign({}, ed, { data, note }));
+    finish(Object.assign({}, ed, { data, note, babyId: s.babyId }));
     return;
   } else {
     data = { end: null, durationMin: null };
@@ -562,7 +631,7 @@ function save() {
       data = { end, durationMin: Math.round((toMs(end) - toMs(at)) / 60000) };
     }
   }
-  const base = { type: s.type, happenedAt: at, data, note };
+  const base = { type: s.type, happenedAt: at, data, note, babyId: s.babyId };
   finish(s.editing ? Object.assign({}, s.editing, base)
     : Object.assign({ id: 'L' + Date.now() + Math.floor(Math.random() * 1000), createdAt: new Date().toISOString() }, base));
 }
@@ -607,10 +676,16 @@ function render() {
 }
 
 // ---------- 记录页 ----------
+// 统计页、疫苗页顶部的当前宝宝一栏，点击切换
+function babyBar() {
+  const b = curBaby();
+  return `<div class="card baby-bar" data-act="pickBaby"><span>${b.gender === 'female' ? '👧' : '👦'} ${b.name ? esc(b.name) : '还没设置昵称'}</span><span class="muted">切换 ›</span></div>`;
+}
 function homeHtml() {
-  const st = getSettings();
-  const recs = cache.filter((r) => r.happenedAt.slice(0, 10) === day)
+  const st = curBaby();
+  const recs = babyRecs().filter((r) => r.happenedAt.slice(0, 10) === day)
     .sort((a, b) => (a.happenedAt < b.happenedAt ? 1 : -1));
+  const many = getBabies().length > 1;
   const f = lastOf('feeding'), d = lastOf('diaper'), sleeping = activeSleep();
   let sleepText = '--';
   if (sleeping) sleepText = '睡眠中 · ' + agoText(minutesAgo(sleeping.happenedAt));
@@ -628,7 +703,10 @@ function homeHtml() {
     ? `<div class="card sync-warn" data-act="tab:vaccine">💉 有 ${vac.length} 针疫苗该打了：${esc(vac.slice(0, 2).join('、'))}${vac.length > 2 ? ' 等' : ''} ›</div>` : '';
   return `
   <div class="card">
-    <div class="baby">${st.name ? esc(st.name) + (st.gender === 'female' ? ' 👧' : ' 👦') : '还没设置宝宝昵称'}</div>
+    <div class="baby-row">
+      <div class="baby">${st.name ? esc(st.name) + (st.gender === 'female' ? ' 👧' : ' 👦') : '还没设置宝宝昵称'}</div>
+      <button class="baby-switch" data-act="pickBaby">${many ? '切换 ▾' : '＋ 添加'}</button>
+    </div>
     <div class="baby-sub">${sub}</div>
     <div class="status">
       ${status('🍼 上次吃奶', f ? agoText(minutesAgo(f.happenedAt)) : '--')}
@@ -662,7 +740,7 @@ function statsHtml() {
   for (let i = 0; i < range; i++) {
     stats[dateStr(-i)] = { feedingCount: 0, feedingAmountMl: 0, breastMinutes: 0, peeCount: 0, poopCount: 0, sleepMinutes: 0 };
   }
-  cache.forEach((r) => {
+  babyRecs().forEach((r) => {
     const x = stats[r.happenedAt.slice(0, 10)];
     if (!x) return;
     const d = r.data || {};
@@ -689,8 +767,8 @@ function statsHtml() {
     <div class="bar-val">${x.text}</div></div>`).join('');
 
   const card = (val, label) => `<div class="grid-item"><div class="grid-val">${val}</div><div class="grid-label">${label}</div></div>`;
-  const metrics = cache.filter((r) => r.type === 'metrics').sort((a, b) => (a.happenedAt < b.happenedAt ? 1 : -1)).slice(0, 20);
-  return `
+  const metrics = babyRecs().filter((r) => r.type === 'metrics').sort((a, b) => (a.happenedAt < b.happenedAt ? 1 : -1)).slice(0, 20);
+  return babyBar() + `
   <div class="card">
     <h2>趋势</h2>
     <div class="chips">${chips('range', [['7', '近7天'], ['30', '近30天']], String(range))}</div>
@@ -727,7 +805,7 @@ function saveMetric() {
   if (!Object.keys(d).length) return toast('请至少填写一项');
   if (d.weightKg !== undefined && (!(d.weightKg > 0) || d.weightKg > 30)) return toast('体重请填 0~30 kg');
   const time = toLocal(new Date()).slice(11);
-  finish({ id: 'L' + Date.now() + Math.floor(Math.random() * 1000), type: 'metrics',
+  finish({ id: 'L' + Date.now() + Math.floor(Math.random() * 1000), type: 'metrics', babyId: curBaby().id,
     happenedAt: $('mDate').value + 'T' + time, data: d, note: '', createdAt: new Date().toISOString() });
 }
 
@@ -764,12 +842,12 @@ function addMonths(dateStr, months) {
 function ageText(months) { return months === 0 ? '出生时' : months % 12 === 0 ? months / 12 + '周岁' : months + '月龄'; }
 function dayDiff(a, b) { return Math.round((new Date(a + 'T00:00:00') - new Date(b + 'T00:00:00')) / 86400000); }
 // 全部疫苗：计划内（按生日推算应打日期）+ 自费（自己填的应打日期），并带上接种记录
-function vaccineList(birthDate, gender, recs) {
+function vaccineList(birthDate, gender, recs, babyId) {
   const list = (recs || []);
   const done = {};
   list.forEach((v) => { done[v.id] = v; });
   const out = VACCINE_PLAN.concat(gender === 'female' ? HPV_PLAN : [])
-    .map(([mo, name, dose, key]) => ({ id: 'VP-' + key, plan: true, name, dose, age: ageText(mo), dueDate: addMonths(birthDate, mo) }));
+    .map(([mo, name, dose, key]) => ({ id: (babyId || FIRST_BABY) + '-VP-' + key, plan: true, name, dose, age: ageText(mo), dueDate: addMonths(birthDate, mo) }));
   list.forEach((v) => { if (!v.plan) out.push({ id: v.id, plan: false, name: v.name, dose: '', age: '自费', dueDate: v.dueDate || '' }); });
   out.forEach((it) => { it.done = done[it.id] || null; });
   return out;
@@ -789,9 +867,9 @@ function groupVaccines(list, today) {
 
 // 首页提醒：现在有几针疫苗该打了
 function dueVaccineNames() {
-  const st = getSettings();
+  const st = curBaby();
   if (!st.birthDate) return [];
-  return groupVaccines(vaccineList(st.birthDate, st.gender, getVaccines()), dateStr(0)).due
+  return groupVaccines(vaccineList(st.birthDate, st.gender, babyVaccines(), st.id), dateStr(0)).due
     .map((it) => it.name + (it.dose ? ' ' + it.dose : ''));
 }
 function vacRow(it) {
@@ -815,15 +893,15 @@ function vacRow(it) {
     <div class="rec-body"><div class="rec-sum">${esc(it.name)}</div><div class="rec-note">${esc(sub)}</div></div>${badge}</div>`;
 }
 function vaccineHtml() {
-  const st = getSettings();
-  if (!st.birthDate) return `
+  const st = curBaby();
+  if (!st.birthDate) return babyBar() + `
   <div class="card">
     <h2>💉 疫苗接种</h2>
     <div class="muted" style="margin-bottom:10px">填上宝宝生日后，会按国家免疫规划的时间表自动算出每一针该打的时间。</div>
     <button class="btn" data-act="tab:settings">去设置生日</button>
   </div>`;
   const today = dateStr(0);
-  const all = vaccineList(st.birthDate, st.gender, getVaccines());
+  const all = vaccineList(st.birthDate, st.gender, babyVaccines(), st.id);
   const g = groupVaccines(all, today);
   const planAll = all.filter((it) => it.plan), planDone = planAll.filter((it) => it.done);
   const pct = planAll.length ? Math.round((planDone.length / planAll.length) * 100) : 0;
@@ -837,7 +915,7 @@ function vaccineHtml() {
       ? `<button class="grp-more" data-act="vacToggle:${key}">${vacOpen[key] ? '收起' : '显示全部 ' + items.length + ' 针'} ›</button>` : '';
     return `<div class="card list"><div class="grp-head"><span>${title}（${items.length}）</span>${more}</div>${items.slice(0, max).map(vacRow).join('')}</div>`;
   };
-  return `
+  return babyBar() + `
   <div class="card">
     <h2>💉 疫苗接种</h2>
     <div class="bar"><div class="bar-label">免费疫苗</div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><div class="bar-val">${planDone.length}/${planAll.length} 针</div></div>
@@ -853,9 +931,9 @@ function vaccineHtml() {
 
 // 疫苗面板：标记已接种（填实际接种日期和备注）
 function openVacPanel(id) {
-  const st = getSettings();
-  const recs = getVaccines();
-  const item = id ? vaccineList(st.birthDate || dateStr(0), st.gender, recs).find((it) => it.id === id) : null;
+  const st = curBaby();
+  const recs = babyVaccines();
+  const item = id ? vaccineList(st.birthDate || dateStr(0), st.gender, recs, st.id).find((it) => it.id === id) : null;
   const rec = id ? (recs.find((v) => v.id === id) || null) : null;
   s = {
     vac: item, editing: rec, name: item ? item.name : '', dueDate: item ? item.dueDate : '',
@@ -896,6 +974,7 @@ function saveVac() {
     if (!s.dueDate) return toast('请选择应打日期');
     rec = Object.assign({ id: 'V' + Date.now() + Math.floor(Math.random() * 1000), plan: false, name, dueDate: s.dueDate }, rec);
   }
+  rec.babyId = curBaby().id;
   rec.createdAt = rec.createdAt || now;
   setVaccines(getVaccines().filter((v) => v.id !== rec.id).concat(rec));
   closePanel();
@@ -942,21 +1021,17 @@ function shareHtml() {
   </div>`;
 }
 function settingsHtml() {
-  const st = getSettings();
   const row = settingRow;
   const on = !!getGH();
   return `
   <div class="card">
     <h2>👶 宝宝</h2>
-    <div class="label">昵称</div><input class="inp" id="sName" value="${esc(st.name || '')}" placeholder="如：小宝">
-    <div class="label">性别</div>
-    <select class="inp" id="sGender"><option value="male"${st.gender !== 'female' ? ' selected' : ''}>男</option><option value="female"${st.gender === 'female' ? ' selected' : ''}>女</option></select>
-    <div class="label">生日</div><input class="inp" type="date" id="sBirth" value="${st.birthDate || ''}">
-    <button class="btn" data-act="saveSettings">保存</button>
+    ${sortBabies(getBabies()).map((b) => `<div class="setting-row"><span>${b.gender === 'female' ? '👧' : '👦'} ${esc(b.name || '未命名')}${b.birthDate ? ' <span class="muted">' + b.birthDate + '</span>' : ''}</span><button class="btn small" data-act="babyEdit:${b.id}">编辑</button></div>`).join('')}
+    <div style="margin-top:12px"><button class="btn ghost" data-act="babyAdd">➕ 添加宝宝</button></div>
   </div>
   <div class="card">
     <h2>💾 数据</h2>
-    <div class="muted" style="margin-bottom:10px">这台设备上共 ${cache.length} 条记录。建议定期导出备份。</div>
+    <div class="muted" style="margin-bottom:10px">这台设备上共 ${cache.length} 条记录（所有宝宝）。建议定期导出备份。</div>
     ${row('备份文件（含全部记录，可导入恢复）', 'exportJson', '导出')}
     ${row('从备份文件恢复', 'importJson', '导入')}
     ${row('导出 CSV（可用 Excel 打开）', 'exportCsv', '导出')}
@@ -966,10 +1041,62 @@ function settingsHtml() {
     ? '已开启家人共享：换手机或清除浏览器数据后，重新打开配对链接即可恢复。'
     : '未开启共享时，数据只存在这台设备的这个浏览器里。清除浏览器数据会丢失记录，换手机前请先导出备份。'}</div></div>`;
 }
-function saveSettings() {
-  setSettings({ name: $('sName').value.trim(), gender: $('sGender').value, birthDate: $('sBirth').value, _at: new Date().toISOString() });
+// 宝宝选择面板：列出所有宝宝，可添加
+function openBabyPicker() {
+  const cur = curBaby().id;
+  s = { babyPick: true };
+  $('panel').innerHTML = '<div class="panel-head"><div class="panel-title">选择宝宝</div><button class="close" data-act="close">✕</button></div>' +
+    '<div class="list">' + sortBabies(getBabies()).map((b) => `<div class="rec" data-act="baby:${b.id}">
+      <div class="rec-icon">${b.gender === 'female' ? '👧' : '👦'}</div>
+      <div class="rec-body"><div class="rec-sum">${esc(b.name || '未命名')}</div><div class="rec-note">${b.birthDate ? '生日 ' + b.birthDate : '还没填生日'}</div></div>
+      ${b.id === cur ? '<span class="badge-done">当前</span>' : ''}</div>`).join('') + '</div>' +
+    '<button class="btn ghost" data-act="babyAddSwitch" style="margin-top:10px">➕ 添加宝宝</button>';
+  $('panel').hidden = false;
+  $('mask').hidden = false;
+}
+// 添加或编辑宝宝的面板；switchTo：保存后是否切换到这个宝宝
+function openBabyPanel(id, switchTo) {
+  const b = getBabies().find((x) => x.id === id) || null;
+  s = { babyId: id, switch: !!switchTo, bName: b ? (b.name || '') : '', bGender: b && b.gender === 'female' ? 'female' : 'male', bBirth: b ? (b.birthDate || '') : '' };
+  $('panel').innerHTML = '<div class="panel-head"><div class="panel-title">' + (b ? '编辑宝宝' : '添加宝宝') + '</div><button class="close" data-act="close">✕</button></div>' +
+    '<div class="label">昵称</div><input class="inp" data-f="bName" value="' + esc(s.bName) + '" placeholder="如：二宝">' +
+    '<div class="label">性别</div><div class="chips">' + chips('bGender', [['male', '👦 男'], ['female', '👧 女']], s.bGender) + '</div>' +
+    '<div class="label">生日</div><input class="inp" type="date" data-f="bBirth" value="' + esc(s.bBirth) + '">' +
+    '<div class="actions">' + (b && getBabies().length > 1 ? '<button class="btn danger" data-act="delBaby">删除</button>' : '') +
+    '<button class="btn" data-act="saveBaby">保存</button></div>';
+  $('panel').hidden = false;
+  $('mask').hidden = false;
+}
+function saveBaby() {
+  const name = s.bName.trim();
+  if (!name) return toast('请填写昵称');
+  const now = new Date().toISOString(), list = getBabies();
+  let b = list.find((x) => x.id === s.babyId);
+  const info = { name, gender: s.bGender, birthDate: s.bBirth, updatedAt: now };
+  if (b) Object.assign(b, info);
+  else { b = Object.assign({ id: 'B' + Date.now(), createdAt: now }, info); list.push(b); }
+  writeBabies(list);
+  if (s.switch) localStorage.setItem(CUR_KEY, b.id);
+  closePanel();
+  render();
   toast('已保存');
   markDirty();
+}
+// 删除宝宝：宝宝本身和她的全部记录、疫苗接种记录都留删除标记，同步后其他设备才会跟着删
+function delBaby() {
+  const list = getBabies(), b = list.find((x) => x.id === s.babyId);
+  if (!b || list.length < 2) return;
+  if (!confirm('确定删除「' + (b.name || '未命名') + '」吗？这个宝宝的全部记录和疫苗接种记录会一起删除，全家所有设备上也会删除，无法恢复。')) return;
+  const id = b.id, now = new Date().toISOString(), d = getDeleted();
+  const recs = cache.filter((r) => babyOf(r) === id);
+  [id].concat(recs.map((r) => r.id), getVaccines().filter((v) => babyOf(v) === id).map((v) => v.id)).forEach((x) => { d[x] = now; });
+  setDeleted(d);
+  setVaccines(getVaccines().filter((v) => babyOf(v) !== id));
+  writeBabies(list.filter((x) => x.id !== id));
+  cache = cache.filter((r) => babyOf(r) !== id);
+  tx('readwrite', (st) => recs.forEach((r) => st.delete(r.id)))
+    .then(() => { closePanel(); render(); toast('已删除'); markDirty(); })
+    .catch(() => toast('删除失败'));
 }
 function download(name, content, mime) {
   const a = document.createElement('a');
@@ -981,7 +1108,7 @@ function download(name, content, mime) {
 }
 function exportJson() {
   download('宝宝记录备份-' + dateStr(0) + '.json',
-    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), records: cache, vaccines: getVaccines(), deleted: getDeleted() }),
+    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), babies: getBabies(), records: cache, vaccines: getVaccines(), deleted: getDeleted() }),
     'application/json');
 }
 function importJson(file) {
@@ -1004,9 +1131,21 @@ function importJson(file) {
       const i = vacs.findIndex((x) => x.id === v.id);
       if (i < 0) vacs.push(v); else if (recTime(v) > recTime(vacs[i])) vacs[i] = v;
     });
+    // 宝宝列表同样按修改时间取较新的；老备份没有宝宝列表，只有第一个宝宝的信息
+    const bl = getBabies();
+    (Array.isArray(data.babies) ? data.babies : []).forEach((b) => {
+      if (!b || !b.id || (del[b.id] || '') > babyTime(b)) return;
+      const i = bl.findIndex((x) => x.id === b.id);
+      if (i < 0) bl.push(b); else if (babyTime(b) > babyTime(bl[i])) bl[i] = b;
+    });
+    const b0 = bl.find((x) => x.id === FIRST_BABY), bs = data.settings;
+    if (b0 && bs && !data.babies && (bs._at || '') > babyTime(b0)) {
+      Object.assign(b0, { name: bs.name || '', gender: bs.gender === 'female' ? 'female' : 'male', birthDate: bs.birthDate || '', updatedAt: bs._at });
+    }
     Promise.all(valid.map((r) => upsert(r))).then(() => {
       setVaccines(vacs);
-      if (data.settings) setSettings(data.settings);
+      writeBabies(bl);
+      migrateVaccines();
       render();
       markDirty();
       toast('导入 ' + valid.length + ' 条，其中新增 ' + valid.filter((r) => !known.has(r.id)).length + ' 条');
@@ -1016,9 +1155,11 @@ function importJson(file) {
 }
 function exportCsv() {
   const cell = (v) => '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
-  const lines = ['记录ID,类型,时间,详情,备注,记录时间'];
+  const names = {};
+  getBabies().forEach((b) => { names[b.id] = b.name || ''; });
+  const lines = ['记录ID,宝宝,类型,时间,详情,备注,记录时间'];
   cache.slice().sort((a, b) => (a.happenedAt < b.happenedAt ? 1 : -1)).forEach((r) => {
-    lines.push([r.id, TYPE_META[r.type].label, r.happenedAt.replace('T', ' '), summary(r), r.note || '', r.createdAt || ''].map(cell).join(','));
+    lines.push([r.id, names[babyOf(r)] || '', TYPE_META[r.type].label, r.happenedAt.replace('T', ' '), summary(r), r.note || '', r.createdAt || ''].map(cell).join(','));
   });
   download('宝宝记录-' + dateStr(0) + '.csv', '\ufeff' + lines.join('\r\n'), 'text/csv');
 }
@@ -1026,7 +1167,7 @@ function exportCsv() {
 // ---------- 事件 ----------
 document.addEventListener('click', (e) => {
   // 面板重绘前先同步输入框，避免丢字
-  const sync = () => { if (s) ['date', 'time', 'note', 'custom', 'name', 'dueDate'].forEach((f) => { const el = $('panel').querySelector(`[data-f="${f}"]`); if (el) s[f] = el.value; }); };
+  const sync = () => { if (s) ['date', 'time', 'note', 'custom', 'name', 'dueDate', 'bName', 'bBirth'].forEach((f) => { const el = $('panel').querySelector(`[data-f="${f}"]`); if (el) s[f] = el.value; }); };
   sync();
   const chip = e.target.closest('.chip[data-k]');
   if (chip) {
@@ -1043,6 +1184,13 @@ document.addEventListener('click', (e) => {
   if (!btn) return;
   const [act, arg] = btn.dataset.act.split(':');
   if (act === 'tab') { view = arg; return render(); }
+  if (act === 'pickBaby') return openBabyPicker();
+  if (act === 'baby') { localStorage.setItem(CUR_KEY, arg); closePanel(); return render(); }
+  if (act === 'babyEdit') return openBabyPanel(arg, false);
+  if (act === 'babyAdd') return openBabyPanel(null, false);
+  if (act === 'babyAddSwitch') return openBabyPanel(null, true);
+  if (act === 'saveBaby') return saveBaby();
+  if (act === 'delBaby') return delBaby();
   if (act === 'add') return openPanel(arg, arg === 'sleep' ? activeSleep() : null);
   if (act === 'edit') return openPanel(arg, cache.find((r) => r.id === btn.dataset.id));
   if (act === 'save') return save();
@@ -1062,7 +1210,6 @@ document.addEventListener('click', (e) => {
   if (act === 'delVac') return delVac();
   if (act === 'vacToggle') { vacOpen[arg] = !vacOpen[arg]; return render(); }
   if (act === 'saveMetric') return saveMetric();
-  if (act === 'saveSettings') return saveSettings();
   if (act === 'exportJson') return exportJson();
   if (act === 'exportCsv') return exportCsv();
   if (act === 'importJson') return $('importFile').click();
@@ -1078,6 +1225,7 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && s) close
 $('importFile').addEventListener('change', (e) => { if (e.target.files[0]) importJson(e.target.files[0]); e.target.value = ''; });
 
 // ---------- 启动 ----------
+migrateVaccines();
 takePairLink();
 bootP = tx('readonly', (st) => st.getAll()).then((all) => {
   cache = all || [];
