@@ -109,6 +109,8 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 /* 设置 */
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid #f5ede5; }
 .setting-row:last-child { border-bottom: 0; }
+textarea.inp { resize: none; font-size: 13px; line-height: 1.5; word-break: break-all; color: #999; }
+.sync-warn { color: #FF7043; background: #FFF0EA; font-size: 14px; box-shadow: none; }
 </style>
 </head>
 <body>
@@ -157,6 +159,207 @@ function upsert(rec) {
 function remove(id) {
   cache = cache.filter((r) => r.id !== id);
   return tx('readwrite', (s) => s.delete(id));
+}
+
+// ---------- GitHub 同步（家人共享） ----------
+// 全家的记录合并存在 GitHub 私有仓库的一个 JSON 文件里；每台设备配对后自动拉取和推送
+const GH_KEY = 'br_github', DEL_KEY = 'br_deleted', SYNC_KEY = 'br_sync';
+const GH_API = 'https://api.github.com';
+const SITE_URL = 'https://wucx-develop.github.io/baby-record/';
+const DATA_PATH = 'data.json';
+function readJSON(key, fallback) { try { return JSON.parse(localStorage.getItem(key)) || fallback; } catch (e) { return fallback; } }
+const getGH = () => readJSON(GH_KEY, null);
+const getDeleted = () => readJSON(DEL_KEY, {});
+function setDeleted(d) { localStorage.setItem(DEL_KEY, JSON.stringify(d || {})); }
+const getSync = () => readJSON(SYNC_KEY, {});
+function setSync(patch) { localStorage.setItem(SYNC_KEY, JSON.stringify(Object.assign(getSync(), patch))); }
+
+// SYNC-PURE-START（以下为纯函数，可在 Node 里单独测试）
+const toBytes = (str) => Array.from(new TextEncoder().encode(str), (b) => String.fromCharCode(b)).join('');
+const fromBytes = (bin) => new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+function b64urlEncode(str) { return btoa(toBytes(str)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
+function b64urlDecode(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  return fromBytes(atob(s + '='.repeat((4 - s.length % 4) % 4)));
+}
+function recTime(r) { return r.updatedAt || r.createdAt || ''; }
+function sortDeep(v) {
+  if (Array.isArray(v)) return v.map(sortDeep);
+  if (v && typeof v === 'object') { const o = {}; Object.keys(v).sort().forEach((k) => { o[k] = sortDeep(v[k]); }); return o; }
+  return v;
+}
+// 规范化：用来判断"本地和云端是否已经一致"
+function canonical(state) {
+  if (!state) return '';
+  const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return JSON.stringify(sortDeep({ settings: state.settings || {}, records: (state.records || []).slice().sort(byId), deleted: state.deleted || {} }));
+}
+// 合并规则：每条记录取修改时间较新的版本；删除标记也取较新的，且比记录新才算删除
+function mergeState(localRecs, localDel, localSettings, remote, now) {
+  remote = remote || { records: [], deleted: {}, settings: {} };
+  const byId = {};
+  localRecs.forEach((r) => { byId[r.id] = r; });
+  remote.records.forEach((r) => {
+    if (r && r.id && (!byId[r.id] || recTime(r) > recTime(byId[r.id]))) byId[r.id] = r;
+  });
+  const deleted = {};
+  [localDel, remote.deleted].forEach((d) => Object.keys(d || {}).forEach((id) => {
+    if (!deleted[id] || deleted[id] < d[id]) deleted[id] = d[id];
+  }));
+  const records = [];
+  Object.keys(byId).forEach((id) => { if (!((deleted[id] || '') > recTime(byId[id]))) records.push(byId[id]); });
+  // 删除标记保留一年，之后清理
+  const cutoff = new Date(now - 365 * 86400000).toISOString();
+  Object.keys(deleted).forEach((id) => { if (deleted[id] < cutoff) delete deleted[id]; });
+  const ls = localSettings || {}, rs = remote.settings || {};
+  let settings = (rs._at || '') > (ls._at || '') ? rs : ls;
+  if (!rs._at && !ls._at && !(ls.name || ls.birthDate) && (rs.name || rs.birthDate)) settings = rs;
+  const state = { app: 'baby-record', version: 1, updatedAt: new Date(now).toISOString(), settings, records, deleted };
+  // 本地因这次合并产生的变化条数（新增、更新、删除、宝宝信息变化）
+  const before = {}, live = {};
+  localRecs.forEach((r) => { before[r.id] = r; });
+  records.forEach((r) => { live[r.id] = 1; });
+  let changed = 0;
+  records.forEach((r) => { if (before[r.id] !== r) changed++; });
+  Object.keys(before).forEach((id) => { if (!live[id]) changed++; });
+  if (settings !== ls) changed++;
+  return { state, changed };
+}
+// SYNC-PURE-END
+
+async function ghReq(method, path, token, body) {
+  let res;
+  try {
+    res = await fetch(GH_API + path, {
+      method,
+      headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+  } catch (e) { throw new Error('连不上 GitHub，请稍后再试'); }
+  if (res.status === 401) throw new Error('令牌无效或已过期，请重新配置');
+  if (res.status === 403) throw new Error('令牌权限不足，或操作太频繁，请稍后再试');
+  if (res.status === 404 && method === 'GET') return null;
+  if (res.status === 409) { const e = new Error('conflict'); e.conflict = true; throw e; }
+  if (!res.ok) throw new Error('GitHub 返回错误 ' + res.status);
+  return res.json();
+}
+function ghPath(cfg) { return '/repos/' + cfg.owner + '/' + cfg.repo + '/contents/' + DATA_PATH; }
+
+// 读取云端数据；文件还不存在时返回 null
+async function fetchState(cfg) {
+  const f = await ghReq('GET', ghPath(cfg) + '?ref=' + encodeURIComponent(cfg.branch), cfg.token);
+  if (!f) return null;
+  if (f.encoding !== 'base64' || !f.content) throw new Error('云端数据文件读取失败');
+  const state = JSON.parse(fromBytes(atob(f.content.replace(/\s/g, ''))));
+  if (!state || !Array.isArray(state.records)) throw new Error('云端数据格式不对');
+  return { sha: f.sha, state };
+}
+async function pushState(cfg, state, sha) {
+  const body = { message: 'sync ' + new Date().toISOString(), branch: cfg.branch, content: btoa(toBytes(JSON.stringify(state))) };
+  if (sha) body.sha = sha;
+  await ghReq('PUT', ghPath(cfg), cfg.token, body);
+}
+// 把合并结果写入本地
+function applyState(state) {
+  setDeleted(state.deleted);
+  setSettings(state.settings);
+  const recs = state.records;
+  if (recs.length === cache.length && recs.every((r, i) => r === cache[i])) return Promise.resolve();
+  cache = recs;
+  return tx('readwrite', (st) => { st.clear(); recs.forEach((r) => st.put(r)); });
+}
+
+let syncing = false, syncTimer = null, changeSeq = 0, bootP = Promise.resolve();
+function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(), 2000); }
+// 本地有新改动：标记待同步，稍后自动推送
+function markDirty() {
+  if (!getGH()) return;
+  changeSeq++;
+  setSync({ dirty: true, error: '' });
+  scheduleSync();
+}
+// 同步：拉取 → 合并 → 有差异就推送；推送时发现别人刚更新过，就重新拉取再试
+async function sync(manual) {
+  const cfg = getGH();
+  if (!cfg || syncing) return;
+  syncing = true;
+  let err = '', seq = changeSeq;
+  try {
+    await bootP; // 等本地记录读完再合并，避免被读出来的旧数据覆盖
+    for (let i = 0; i < 3; i++) {
+      const remote = await fetchState(cfg);
+      const merged = mergeState(cache, getDeleted(), getSettings(), remote && remote.state, Date.now());
+      seq = changeSeq;
+      await applyState(merged.state);
+      if (canonical(merged.state) === canonical(remote && remote.state)) break;
+      try { await pushState(cfg, merged.state, remote && remote.sha); break; }
+      catch (e) { if (!e.conflict || i === 2) throw e; }
+    }
+  } catch (e) { err = e.message || '同步失败'; }
+  syncing = false;
+  setSync({ error: err, dirty: !!err || changeSeq !== seq, last: err ? getSync().last : new Date().toISOString() });
+  if (changeSeq !== seq) scheduleSync();
+  if (manual) toast(err || '同步完成');
+  if (!s && (manual || view === 'home')) render();
+}
+
+function syncStatusText() {
+  const syn = getSync();
+  if (syn.error) return '⚠️ ' + syn.error;
+  if (syn.dirty) return '有新的改动，正在同步…';
+  if (syn.last) return '上次同步 ' + agoText(Math.floor((Date.now() - new Date(syn.last).getTime()) / 60000));
+  return '还没同步过';
+}
+function pairLink() { return SITE_URL + '?pair=' + b64urlEncode(JSON.stringify(getGH())); }
+// 打开配对链接时保存配置
+function takePairLink() {
+  const m = location.search.match(/[?&]pair=([^&]+)/);
+  if (!m) return;
+  let cfg = null;
+  try { cfg = JSON.parse(b64urlDecode(m[1])); } catch (e) { cfg = null; }
+  if (!cfg || !cfg.token || !cfg.owner || !cfg.repo) return toast('配对链接无效');
+  const cur = getGH();
+  if (cur && cur.owner === cfg.owner && cur.repo === cfg.repo && cur.token === cfg.token) return;
+  if (cur && (cur.owner !== cfg.owner || cur.repo !== cfg.repo) &&
+      !confirm('这台设备已连接了另一个家庭的数据，确定切换吗？本地记录会合并到新的家庭。')) return;
+  localStorage.setItem(GH_KEY, JSON.stringify(cfg));
+  localStorage.removeItem(SYNC_KEY);
+  toast('已连接家庭数据，正在同步');
+}
+async function ghConnect() {
+  const repo = $('ghRepo').value.trim().replace(/^https?:\/\/github\.com\//, '').replace(/\.git$/, '').replace(/\/+$/, '');
+  const token = $('ghToken').value.trim();
+  const m = repo.match(/^([\w.-]+)\/([\w.-]+)$/);
+  if (!m) return toast('仓库请填成「用户名/仓库名」');
+  if (!token) return toast('请填写访问令牌');
+  toast('正在连接…');
+  try {
+    const info = await ghReq('GET', '/repos/' + m[1] + '/' + m[2], token);
+    if (!info) throw new Error('找不到仓库，请检查仓库名，以及令牌是否授权了这个仓库');
+    localStorage.setItem(GH_KEY, JSON.stringify({ owner: m[1], repo: m[2], branch: info.default_branch || 'main', token }));
+    localStorage.removeItem(SYNC_KEY);
+    render();
+    sync(true);
+  } catch (e) { toast(e.message || '连接失败'); }
+}
+function ghDisconnect() {
+  if (!confirm('解除后这台设备不再同步，本地记录会保留。确定解除吗？')) return;
+  localStorage.removeItem(GH_KEY);
+  localStorage.removeItem(SYNC_KEY);
+  render();
+  toast('已解除连接');
+}
+function copyPair() {
+  const text = pairLink();
+  const done = () => toast('已复制，发给家人吧');
+  const fallback = () => {
+    const el = $('pairLink');
+    el.focus();
+    el.select();
+    if (document.execCommand('copy')) done(); else toast('请长按上面的链接手动复制');
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fallback);
+  else fallback();
 }
 
 // ---------- 时间与文字 ----------
@@ -337,13 +540,19 @@ function save() {
     : Object.assign({ id: 'L' + Date.now() + Math.floor(Math.random() * 1000), createdAt: new Date().toISOString() }, base));
 }
 function finish(rec) {
-  upsert(rec).then(() => { closePanel(); render(); toast('已记录'); })
+  // 记下修改时间，同步时用它判断哪个设备的版本更新
+  upsert(Object.assign({}, rec, { updatedAt: new Date().toISOString() }))
+    .then(() => { closePanel(); render(); toast('已记录'); markDirty(); })
     .catch(() => toast('保存失败，请先导出备份'));
 }
 function del() {
   const ed = s.editing;
   if (!ed || !confirm('确定删除这条记录吗？')) return;
-  remove(ed.id).then(() => { closePanel(); render(); toast('已删除'); }).catch(() => toast('删除失败'));
+  // 留一个删除标记，同步后其他设备才会跟着删除
+  const d = getDeleted();
+  d[ed.id] = new Date().toISOString();
+  setDeleted(d);
+  remove(ed.id).then(() => { closePanel(); render(); toast('已删除'); markDirty(); }).catch(() => toast('删除失败'));
 }
 
 let toastTimer = null;
@@ -383,6 +592,9 @@ function homeHtml() {
   let sub = '';
   if (st.birthDate) sub = '已出生 ' + Math.floor((toMs(dateStr(0)) - toMs(st.birthDate)) / 86400000) + ' 天';
   const status = (label, val) => `<div class="status-item"><div class="status-label">${label}</div><div class="status-val">${val}</div></div>`;
+  const syn = getSync();
+  const syncWarn = (getGH() && syn.error)
+    ? `<div class="card sync-warn" data-act="syncNow">⚠️ 最新的改动还没同步到云端：${esc(syn.error)}（点击重试）</div>` : '';
   return `
   <div class="card">
     <div class="baby">${st.name ? esc(st.name) + (st.gender === 'female' ? ' 👧' : ' 👦') : '还没设置宝宝昵称'}</div>
@@ -398,6 +610,7 @@ function homeHtml() {
     <button data-act="add:diaper"><div class="icon">💧</div>换尿布</button>
     <button data-act="add:sleep"><div class="icon">😴</div>${sleeping ? '醒了' : '睡觉'}</button>
   </div>
+  ${syncWarn}
   <div class="card datebar">
     <button class="arrow" data-act="prev" aria-label="前一天">‹</button>
     <div class="date-main"><span>${day}</span>${day === dateStr(0) ? '' : '<button class="today-btn" data-act="today">今天</button>'}</div>
@@ -488,9 +701,33 @@ function saveMetric() {
 }
 
 // ---------- 设置页 ----------
+const settingRow = (text, act, label) => `<div class="setting-row"><span>${text}</span><button class="btn small" data-act="${act}">${label}</button></div>`;
+// 家人共享卡片：未连接时填仓库和令牌，已连接时显示状态和配对链接
+function shareHtml() {
+  const cfg = getGH();
+  if (!cfg) return `
+  <div class="card">
+    <h2>👨‍👩‍👧 家人共享</h2>
+    <div class="muted" style="margin-bottom:10px">连接你的 GitHub 私有仓库后，记录会自动同步。家人用配对链接加入后，可以一起记录。</div>
+    <input class="inp" id="ghRepo" placeholder="仓库，如 用户名/baby-record-data" autocapitalize="off" autocomplete="off">
+    <input class="inp" id="ghToken" type="password" placeholder="访问令牌" autocapitalize="off" autocomplete="off">
+    <button class="btn" data-act="ghConnect">连接</button>
+  </div>`;
+  return `
+  <div class="card">
+    <h2>👨‍👩‍👧 家人共享</h2>
+    <div class="muted" style="margin-bottom:10px">已连接 ${esc(cfg.owner)}/${esc(cfg.repo)} · ${esc(syncStatusText())}</div>
+    ${settingRow('手动同步一次', 'syncNow', '同步')}
+    <div class="label">配对链接（发给家人，用浏览器打开即可加入）</div>
+    <textarea class="inp" id="pairLink" readonly rows="3">${pairLink()}</textarea>
+    ${settingRow('复制配对链接', 'copyPair', '复制')}
+    ${settingRow('解除连接（本地记录会保留）', 'ghDisconnect', '解除')}
+  </div>`;
+}
 function settingsHtml() {
   const st = getSettings();
-  const row = (text, act, label) => `<div class="setting-row"><span>${text}</span><button class="btn small" data-act="${act}">${label}</button></div>`;
+  const row = settingRow;
+  const on = !!getGH();
   return `
   <div class="card">
     <h2>👶 宝宝</h2>
@@ -502,16 +739,20 @@ function settingsHtml() {
   </div>
   <div class="card">
     <h2>💾 数据</h2>
-    <div class="muted" style="margin-bottom:10px">数据只存在这台设备的这个浏览器里，共 ${cache.length} 条记录。建议定期导出备份。</div>
+    <div class="muted" style="margin-bottom:10px">这台设备上共 ${cache.length} 条记录。建议定期导出备份。</div>
     ${row('备份文件（含全部记录，可导入恢复）', 'exportJson', '导出')}
     ${row('从备份文件恢复', 'importJson', '导入')}
     ${row('导出 CSV（可用 Excel 打开）', 'exportCsv', '导出')}
   </div>
-  <div class="card"><div class="muted">清除浏览器数据或删除网页会丢失记录，换手机前请先导出备份。</div></div>`;
+  ${shareHtml()}
+  <div class="card"><div class="muted">${on
+    ? '已开启家人共享：换手机或清除浏览器数据后，重新打开配对链接即可恢复。'
+    : '未开启共享时，数据只存在这台设备的这个浏览器里。清除浏览器数据会丢失记录，换手机前请先导出备份。'}</div></div>`;
 }
 function saveSettings() {
-  setSettings({ name: $('sName').value.trim(), gender: $('sGender').value, birthDate: $('sBirth').value });
+  setSettings({ name: $('sName').value.trim(), gender: $('sGender').value, birthDate: $('sBirth').value, _at: new Date().toISOString() });
   toast('已保存');
+  markDirty();
 }
 function download(name, content, mime) {
   const a = document.createElement('a');
@@ -523,7 +764,7 @@ function download(name, content, mime) {
 }
 function exportJson() {
   download('宝宝记录备份-' + dateStr(0) + '.json',
-    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), records: cache }),
+    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), records: cache, deleted: getDeleted() }),
     'application/json');
 }
 function importJson(file) {
@@ -535,9 +776,14 @@ function importJson(file) {
     if (!Array.isArray(list)) return toast('文件里没有记录');
     const known = new Set(cache.map((r) => r.id));
     const valid = list.filter((r) => r && r.id && r.type && r.happenedAt);
+    // 备份里的删除标记也要合并，否则已删除的记录会被旧备份恢复出来
+    const del = getDeleted();
+    Object.keys(data.deleted || {}).forEach((id) => { if (!del[id] || del[id] < data.deleted[id]) del[id] = data.deleted[id]; });
+    setDeleted(del);
     Promise.all(valid.map((r) => upsert(r))).then(() => {
       if (data.settings) setSettings(data.settings);
       render();
+      markDirty();
       toast('导入 ' + valid.length + ' 条，其中新增 ' + valid.filter((r) => !known.has(r.id)).length + ' 条');
     }).catch(() => toast('导入失败'));
   };
@@ -589,15 +835,23 @@ document.addEventListener('click', (e) => {
   if (act === 'exportJson') return exportJson();
   if (act === 'exportCsv') return exportCsv();
   if (act === 'importJson') return $('importFile').click();
+  if (act === 'syncNow') return sync(true);
+  if (act === 'ghConnect') return ghConnect();
+  if (act === 'copyPair') return copyPair();
+  if (act === 'ghDisconnect') return ghDisconnect();
 });
+// 回到页面时同步一次，这样能看到家人刚记的内容
+document.addEventListener('visibilitychange', () => { if (!document.hidden && getGH()) sync(); });
 $('mask').addEventListener('click', closePanel);
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && s) closePanel(); });
 $('importFile').addEventListener('change', (e) => { if (e.target.files[0]) importJson(e.target.files[0]); e.target.value = ''; });
 
 // ---------- 启动 ----------
-tx('readonly', (st) => st.getAll()).then((all) => {
+takePairLink();
+bootP = tx('readonly', (st) => st.getAll()).then((all) => {
   cache = all || [];
   render();
+  sync();
 }).catch(() => toast('无法打开本地存储，请检查浏览器是否禁用了网站数据'));
 // 状态文字随时间刷新
 setInterval(() => { if (view === 'home' && !s) render(); }, 30000);
