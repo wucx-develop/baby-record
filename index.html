@@ -111,6 +111,14 @@ h2 { font-size: 15px; margin: 0 0 10px; }
 .setting-row:last-child { border-bottom: 0; }
 textarea.inp { resize: none; font-size: 13px; line-height: 1.5; word-break: break-all; color: #999; }
 .sync-warn { color: #FF7043; background: #FFF0EA; font-size: 14px; box-shadow: none; }
+
+/* 疫苗 */
+.grp-head { display: flex; justify-content: space-between; align-items: center; font-size: 14px; font-weight: 600; padding: 10px 0 4px; }
+.grp-more { border: 0; background: none; color: #FF8A65; font-size: 12px; font-weight: 400; padding: 4px 8px; }
+.badge-due, .badge-soon, .badge-done { font-size: 13px; white-space: nowrap; }
+.badge-due { font-weight: 600; color: #F56C6C; }
+.badge-soon { color: #999; }
+.badge-done { color: #4CAF50; }
 </style>
 </head>
 <body>
@@ -171,6 +179,13 @@ function readJSON(key, fallback) { try { return JSON.parse(localStorage.getItem(
 const getGH = () => readJSON(GH_KEY, null);
 const getDeleted = () => readJSON(DEL_KEY, {});
 function setDeleted(d) { localStorage.setItem(DEL_KEY, JSON.stringify(d || {})); }
+// 疫苗接种记录（计划内疫苗的接种状态 + 自费疫苗）
+const VAC_KEY = 'br_vaccines';
+function getVaccines() {
+  const v = readJSON(VAC_KEY, []);
+  return Array.isArray(v) ? v.filter((x) => x && x.id) : [];
+}
+function setVaccines(list) { localStorage.setItem(VAC_KEY, JSON.stringify(list || [])); }
 const getSync = () => readJSON(SYNC_KEY, {});
 function setSync(patch) { localStorage.setItem(SYNC_KEY, JSON.stringify(Object.assign(getSync(), patch))); }
 
@@ -192,10 +207,12 @@ function sortDeep(v) {
 function canonical(state) {
   if (!state) return '';
   const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  return JSON.stringify(sortDeep({ settings: state.settings || {}, records: (state.records || []).slice().sort(byId), deleted: state.deleted || {} }));
+  return JSON.stringify(sortDeep({ settings: state.settings || {}, records: (state.records || []).slice().sort(byId), deleted: state.deleted || {},
+    vaccines: (state.vaccines || []).slice().sort(byId) }));
 }
 // 合并规则：每条记录取修改时间较新的版本；删除标记也取较新的，且比记录新才算删除
-function mergeState(localRecs, localDel, localSettings, remote, now) {
+// 疫苗接种记录（vaccines）同样按这个规则合并；旧数据没有 vaccines 字段时当作空
+function mergeState(localRecs, localDel, localSettings, remote, now, localVac) {
   remote = remote || { records: [], deleted: {}, settings: {} };
   const byId = {};
   localRecs.forEach((r) => { byId[r.id] = r; });
@@ -211,17 +228,28 @@ function mergeState(localRecs, localDel, localSettings, remote, now) {
   // 删除标记保留一年，之后清理
   const cutoff = new Date(now - 365 * 86400000).toISOString();
   Object.keys(deleted).forEach((id) => { if (deleted[id] < cutoff) delete deleted[id]; });
+  const vacById = {};
+  (localVac || []).forEach((v) => { if (v && v.id) vacById[v.id] = v; });
+  (Array.isArray(remote.vaccines) ? remote.vaccines : []).forEach((v) => {
+    if (v && v.id && (!vacById[v.id] || recTime(v) > recTime(vacById[v.id]))) vacById[v.id] = v;
+  });
+  const vaccines = [];
+  Object.keys(vacById).forEach((id) => { if (!((deleted[id] || '') > recTime(vacById[id]))) vaccines.push(vacById[id]); });
   const ls = localSettings || {}, rs = remote.settings || {};
   let settings = (rs._at || '') > (ls._at || '') ? rs : ls;
   if (!rs._at && !ls._at && !(ls.name || ls.birthDate) && (rs.name || rs.birthDate)) settings = rs;
-  const state = { app: 'baby-record', version: 1, updatedAt: new Date(now).toISOString(), settings, records, deleted };
+  const state = { app: 'baby-record', version: 1, updatedAt: new Date(now).toISOString(), settings, records, deleted, vaccines };
   // 本地因这次合并产生的变化条数（新增、更新、删除、宝宝信息变化）
-  const before = {}, live = {};
+  const before = {}, live = {}, vBefore = {}, vLive = {};
   localRecs.forEach((r) => { before[r.id] = r; });
+  (localVac || []).forEach((v) => { if (v && v.id) vBefore[v.id] = v; });
   records.forEach((r) => { live[r.id] = 1; });
+  vaccines.forEach((v) => { vLive[v.id] = 1; });
   let changed = 0;
   records.forEach((r) => { if (before[r.id] !== r) changed++; });
   Object.keys(before).forEach((id) => { if (!live[id]) changed++; });
+  vaccines.forEach((v) => { if (vBefore[v.id] !== v) changed++; });
+  Object.keys(vBefore).forEach((id) => { if (!vLive[id]) changed++; });
   if (settings !== ls) changed++;
   return { state, changed };
 }
@@ -263,6 +291,7 @@ async function pushState(cfg, state, sha) {
 function applyState(state) {
   setDeleted(state.deleted);
   setSettings(state.settings);
+  setVaccines(Array.isArray(state.vaccines) ? state.vaccines : []);
   const recs = state.records;
   if (recs.length === cache.length && recs.every((r, i) => r === cache[i])) return Promise.resolve();
   cache = recs;
@@ -288,7 +317,7 @@ async function sync(manual) {
     await bootP; // 等本地记录读完再合并，避免被读出来的旧数据覆盖
     for (let i = 0; i < 3; i++) {
       const remote = await fetchState(cfg);
-      const merged = mergeState(cache, getDeleted(), getSettings(), remote && remote.state, Date.now());
+      const merged = mergeState(cache, getDeleted(), getSettings(), remote && remote.state, Date.now(), getVaccines());
       seq = changeSeq;
       await applyState(merged.state);
       if (canonical(merged.state) === canonical(remote && remote.state)) break;
@@ -572,8 +601,9 @@ let chartType = 'amount';
 function render() {
   if (view === 'home') $('view').innerHTML = homeHtml();
   else if (view === 'stats') $('view').innerHTML = statsHtml();
+  else if (view === 'vaccine') $('view').innerHTML = vaccineHtml();
   else $('view').innerHTML = settingsHtml();
-  $('tabs').innerHTML = '<nav class="tabs">' + [['home', '📝', '记录'], ['stats', '📊', '统计'], ['settings', '⚙️', '设置']]
+  $('tabs').innerHTML = '<nav class="tabs">' + [['home', '📝', '记录'], ['stats', '📊', '统计'], ['vaccine', '💉', '疫苗'], ['settings', '⚙️', '设置']]
     .map(([v, icon, label]) => `<button class="${view === v ? 'on' : ''}" data-act="tab:${v}"><span class="icon">${icon}</span>${label}</button>`)
     .join('') + '</nav>';
 }
@@ -595,6 +625,9 @@ function homeHtml() {
   const syn = getSync();
   const syncWarn = (getGH() && syn.error)
     ? `<div class="card sync-warn" data-act="syncNow">⚠️ 最新的改动还没同步到云端：${esc(syn.error)}（点击重试）</div>` : '';
+  const vac = dueVaccineNames();
+  const vacTip = vac.length
+    ? `<div class="card sync-warn" data-act="tab:vaccine">💉 有 ${vac.length} 针疫苗该打了：${esc(vac.slice(0, 2).join('、'))}${vac.length > 2 ? ' 等' : ''} ›</div>` : '';
   return `
   <div class="card">
     <div class="baby">${st.name ? esc(st.name) + (st.gender === 'female' ? ' 👧' : ' 👦') : '还没设置宝宝昵称'}</div>
@@ -610,7 +643,7 @@ function homeHtml() {
     <button data-act="add:diaper"><div class="icon">💧</div>换尿布</button>
     <button data-act="add:sleep"><div class="icon">😴</div>${sleeping ? '醒了' : '睡觉'}</button>
   </div>
-  ${syncWarn}
+  ${vacTip}${syncWarn}
   <div class="card datebar">
     <button class="arrow" data-act="prev" aria-label="前一天">‹</button>
     <div class="date-main"><span>${day}</span>${day === dateStr(0) ? '' : '<button class="today-btn" data-act="today">今天</button>'}</div>
@@ -700,6 +733,192 @@ function saveMetric() {
     happenedAt: $('mDate').value + 'T' + time, data: d, note: '', createdAt: new Date().toISOString() });
 }
 
+// ---------- 疫苗页 ----------
+// 国家免疫规划（免费疫苗）2025 年版儿童免疫程序：[月龄, 名称, 剂次, 代号]
+// 其中脊灰疫苗 4 剂统一编号（前 2 剂灭活、后 2 剂口服）；百白破自 2025 年起共 5 剂
+const VACCINE_PLAN = [
+  [0, '乙肝疫苗', '第1剂', 'hb1'], [0, '卡介苗', '', 'bcg'],
+  [1, '乙肝疫苗', '第2剂', 'hb2'],
+  [2, '脊灰疫苗', '第1剂 · 灭活', 'po1'], [2, '百白破疫苗', '第1剂', 'dp1'],
+  [3, '脊灰疫苗', '第2剂 · 灭活', 'po2'],
+  [4, '脊灰疫苗', '第3剂 · 口服', 'po3'], [4, '百白破疫苗', '第2剂', 'dp2'],
+  [6, '乙肝疫苗', '第3剂', 'hb3'], [6, '百白破疫苗', '第3剂', 'dp3'], [6, 'A群流脑多糖疫苗', '第1剂', 'mp1'],
+  [8, '麻腮风疫苗', '第1剂', 'mr1'], [8, '乙脑减毒活疫苗', '第1剂', 'je1'],
+  [9, 'A群流脑多糖疫苗', '第2剂', 'mp2'],
+  [18, '百白破疫苗', '第4剂', 'dp4'], [18, '麻腮风疫苗', '第2剂', 'mr2'], [18, '甲肝减毒活疫苗', '', 'ha'],
+  [24, '乙脑减毒活疫苗', '第2剂', 'je2'],
+  [36, 'A群C群流脑多糖疫苗', '第1剂', 'mc1'],
+  [48, '脊灰疫苗', '第4剂 · 口服', 'po4'],
+  [72, '百白破疫苗', '第5剂', 'dp5'], [72, 'A群C群流脑多糖疫苗', '第2剂', 'mc2'],
+];
+// 2025 年 11 月起纳入免疫规划：满 13 周岁女孩接种 2 剂（间隔 6 个月）
+const HPV_PLAN = [[156, '双价HPV疫苗', '第1剂', 'hpv1'], [162, '双价HPV疫苗', '第2剂', 'hpv2']];
+let vacOpen = {}; // 各分组「显示全部」的展开状态
+
+// VACCINE-PURE-START（纯函数，可单独测试）
+// 生日加 n 个自然月；赶上月底就取当月最后一天（如 1月31日 + 1个月 = 2月28日）
+function addMonths(dateStr, months) {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const t = new Date(y, m - 1 + months, 1);
+  const last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  return t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(Math.min(d, last));
+}
+function ageText(months) { return months === 0 ? '出生时' : months % 12 === 0 ? months / 12 + '周岁' : months + '月龄'; }
+function dayDiff(a, b) { return Math.round((new Date(a + 'T00:00:00') - new Date(b + 'T00:00:00')) / 86400000); }
+// 全部疫苗：计划内（按生日推算应打日期）+ 自费（自己填的应打日期），并带上接种记录
+function vaccineList(birthDate, gender, recs) {
+  const list = (recs || []);
+  const done = {};
+  list.forEach((v) => { done[v.id] = v; });
+  const out = VACCINE_PLAN.concat(gender === 'female' ? HPV_PLAN : [])
+    .map(([mo, name, dose, key]) => ({ id: 'VP-' + key, plan: true, name, dose, age: ageText(mo), dueDate: addMonths(birthDate, mo) }));
+  list.forEach((v) => { if (!v.plan) out.push({ id: v.id, plan: false, name: v.name, dose: '', age: '自费', dueDate: v.dueDate || '' }); });
+  out.forEach((it) => { it.done = done[it.id] || null; });
+  return out;
+}
+// 分成三组：该打了 / 还没到 / 已接种
+function groupVaccines(list, today) {
+  const g = { due: [], soon: [], done: [] };
+  list.forEach((it) => {
+    if (it.done) g.done.push(it);
+    else if (it.dueDate && it.dueDate > today) g.soon.push(it);
+    else g.due.push(it);
+  });
+  const byDue = (a, b) => (a.dueDate < b.dueDate ? -1 : a.dueDate > b.dueDate ? 1 : 0);
+  return { due: g.due.sort(byDue), soon: g.soon.sort(byDue), done: g.done.sort((a, b) => (a.done.date < b.done.date ? 1 : -1)) };
+}
+// VACCINE-PURE-END
+
+// 首页提醒：现在有几针疫苗该打了
+function dueVaccineNames() {
+  const st = getSettings();
+  if (!st.birthDate) return [];
+  return groupVaccines(vaccineList(st.birthDate, st.gender, getVaccines()), dateStr(0)).due
+    .map((it) => it.name + (it.dose ? ' ' + it.dose : ''));
+}
+function vacRow(it) {
+  const today = dateStr(0);
+  let icon = '💉', badge = '', sub = '';
+  if (it.done) {
+    icon = '✅';
+    badge = '<span class="badge-done">' + it.done.date + '</span>';
+    sub = [it.dose, '应打 ' + it.dueDate, it.done.note].filter(Boolean).join(' · ');
+  } else if (it.dueDate && it.dueDate > today) {
+    const n = dayDiff(it.dueDate, today);
+    badge = '<span class="badge-soon">' + (n === 1 ? '明天' : '还有 ' + n + ' 天') + '</span>';
+    sub = [it.dose, '应打 ' + it.dueDate + '（' + it.age + '）'].filter(Boolean).join(' · ');
+  } else {
+    badge = '<span class="badge-due">该打了</span>';
+    const n = it.dueDate ? dayDiff(today, it.dueDate) : 0;
+    sub = [it.dose, it.dueDate ? '应打 ' + it.dueDate + '（' + it.age + '）' + (n === 0 ? ' · 今天' : ' · 已过 ' + n + ' 天') : it.age].filter(Boolean).join(' · ');
+  }
+  return `<div class="rec" data-act="vac" data-id="${it.id}">
+    <div class="rec-icon">${icon}</div>
+    <div class="rec-body"><div class="rec-sum">${esc(it.name)}</div><div class="rec-note">${esc(sub)}</div></div>${badge}</div>`;
+}
+function vaccineHtml() {
+  const st = getSettings();
+  if (!st.birthDate) return `
+  <div class="card">
+    <h2>💉 疫苗接种</h2>
+    <div class="muted" style="margin-bottom:10px">填上宝宝生日后，会按国家免疫规划的时间表自动算出每一针该打的时间。</div>
+    <button class="btn" data-act="tab:settings">去设置生日</button>
+  </div>`;
+  const today = dateStr(0);
+  const all = vaccineList(st.birthDate, st.gender, getVaccines());
+  const g = groupVaccines(all, today);
+  const planAll = all.filter((it) => it.plan), planDone = planAll.filter((it) => it.done);
+  const pct = planAll.length ? Math.round((planDone.length / planAll.length) * 100) : 0;
+  const next = g.soon[0];
+  const hint = g.due.length ? `⏰ 现在有 <b>${g.due.length}</b> 针该打了`
+    : next ? `下一针：${esc(next.name)} ${next.dose}，${next.dueDate}（${next.age}）` : '';
+  const group = (key, title, items) => {
+    if (!items.length) return '';
+    const max = vacOpen[key] ? items.length : 6;
+    const more = items.length > 6
+      ? `<button class="grp-more" data-act="vacToggle:${key}">${vacOpen[key] ? '收起' : '显示全部 ' + items.length + ' 针'} ›</button>` : '';
+    return `<div class="card list"><div class="grp-head"><span>${title}（${items.length}）</span>${more}</div>${items.slice(0, max).map(vacRow).join('')}</div>`;
+  };
+  return `
+  <div class="card">
+    <h2>💉 疫苗接种</h2>
+    <div class="bar"><div class="bar-label">免费疫苗</div><div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div><div class="bar-val">${planDone.length}/${planAll.length} 针</div></div>
+    ${hint ? `<div class="tip">${hint}</div>` : ''}
+    <div class="muted" style="margin:10px 0 12px">按国家免疫规划（2025 年版）的时间表和宝宝生日推算，仅供参考，具体以接种门诊和预防接种证为准。</div>
+    <button class="btn ghost" data-act="addVac">➕ 添加自费疫苗</button>
+  </div>
+  ${g.due.length ? '' : '<div class="card"><h2>✅ 暂时没有该打的疫苗</h2></div>'}
+  ${group('due', '⏰ 该打了', g.due)}
+  ${group('soon', '📅 还没到', g.soon)}
+  ${group('done', '✅ 已接种', g.done)}`;
+}
+
+// 疫苗面板：标记已接种（填实际接种日期和备注）
+function openVacPanel(id) {
+  const st = getSettings();
+  const recs = getVaccines();
+  const item = id ? vaccineList(st.birthDate || dateStr(0), st.gender, recs).find((it) => it.id === id) : null;
+  const rec = id ? (recs.find((v) => v.id === id) || null) : null;
+  s = {
+    vac: item, editing: rec, name: item ? item.name : '', dueDate: item ? item.dueDate : '',
+    title: item ? item.name + (item.dose ? ' ' + item.dose : '') : '添加自费疫苗',
+    date: rec && rec.date ? rec.date : dateStr(0), note: rec ? (rec.note || '') : '',
+  };
+  renderVacPanel();
+  $('panel').hidden = false;
+  $('mask').hidden = false;
+}
+function renderVacPanel() {
+  let body = '';
+  if (s.vac && s.vac.plan) {
+    body += '<div class="tip">应打时间：' + s.vac.dueDate + '（' + s.vac.age + '）</div>';
+  } else {
+    body += '<div class="label">疫苗名称</div><input class="inp" data-f="name" value="' + esc(s.name) + '" placeholder="如：13价肺炎疫苗">' +
+      '<div class="label">应打日期</div><input class="inp" type="date" data-f="dueDate" value="' + esc(s.dueDate) + '">';
+  }
+  body += picker('实际接种日期', 'date', 'date') +
+    '<div class="label">备注</div><input class="inp" placeholder="备注（可选，如疫苗品牌）" data-f="note" value="' + esc(s.note) + '">';
+  body += '<div class="actions">' +
+    (s.editing && s.vac.plan ? '<button class="btn danger" data-act="unmarkVac">取消已接种</button>' : '') +
+    (s.vac && !s.vac.plan ? '<button class="btn danger" data-act="delVac">删除</button>' : '') +
+    '<button class="btn" data-act="saveVac">' + (s.editing ? '保存' : '标记已接种') + '</button></div>';
+  $('panel').innerHTML = '<div class="panel-head"><div class="panel-title">' + esc(s.title) + '</div>' +
+    '<button class="close" data-act="close">✕</button></div>' + body;
+}
+function saveVac() {
+  if (!s.date) return toast('请选择接种日期');
+  if (s.date > dateStr(0)) return toast('接种日期不能晚于今天');
+  const now = new Date().toISOString();
+  let rec = { date: s.date, note: s.note.trim(), updatedAt: now };
+  if (s.vac) {
+    rec = Object.assign({}, s.editing, rec, { id: s.vac.id, plan: !!s.vac.plan, name: s.vac.name, dose: s.vac.plan ? s.vac.dose : '', dueDate: s.vac.dueDate });
+  } else {
+    const name = s.name.trim();
+    if (!name) return toast('请填写疫苗名称');
+    if (!s.dueDate) return toast('请选择应打日期');
+    rec = Object.assign({ id: 'V' + Date.now() + Math.floor(Math.random() * 1000), plan: false, name, dueDate: s.dueDate }, rec);
+  }
+  rec.createdAt = rec.createdAt || now;
+  setVaccines(getVaccines().filter((v) => v.id !== rec.id).concat(rec));
+  closePanel();
+  render();
+  toast('已记录');
+  markDirty();
+}
+// 删除也留一个删除标记，同步后其他设备才会跟着改
+function removeVac(id, msg) {
+  const d = getDeleted();
+  d[id] = new Date().toISOString();
+  setDeleted(d);
+  setVaccines(getVaccines().filter((v) => v.id !== id));
+  closePanel();
+  render();
+  toast(msg);
+  markDirty();
+}
+function unmarkVac() { if (s && s.vac && confirm('取消「' + s.vac.name + '」的已接种标记？')) removeVac(s.vac.id, '已取消'); }
+function delVac() { if (s && s.vac && confirm('确定删除「' + s.vac.name + '」吗？')) removeVac(s.vac.id, '已删除'); }
+
 // ---------- 设置页 ----------
 const settingRow = (text, act, label) => `<div class="setting-row"><span>${text}</span><button class="btn small" data-act="${act}">${label}</button></div>`;
 // 家人共享卡片：未连接时填仓库和令牌，已连接时显示状态和配对链接
@@ -764,7 +983,7 @@ function download(name, content, mime) {
 }
 function exportJson() {
   download('宝宝记录备份-' + dateStr(0) + '.json',
-    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), records: cache, deleted: getDeleted() }),
+    JSON.stringify({ app: 'baby-record', version: 1, exportedAt: new Date().toISOString(), settings: getSettings(), records: cache, vaccines: getVaccines(), deleted: getDeleted() }),
     'application/json');
 }
 function importJson(file) {
@@ -780,7 +999,15 @@ function importJson(file) {
     const del = getDeleted();
     Object.keys(data.deleted || {}).forEach((id) => { if (!del[id] || del[id] < data.deleted[id]) del[id] = data.deleted[id]; });
     setDeleted(del);
+    // 疫苗接种记录也一起恢复，同样按修改时间取较新的
+    const vacs = getVaccines();
+    (Array.isArray(data.vaccines) ? data.vaccines : []).forEach((v) => {
+      if (!v || !v.id || !v.date || (del[v.id] || '') > recTime(v)) return;
+      const i = vacs.findIndex((x) => x.id === v.id);
+      if (i < 0) vacs.push(v); else if (recTime(v) > recTime(vacs[i])) vacs[i] = v;
+    });
     Promise.all(valid.map((r) => upsert(r))).then(() => {
+      setVaccines(vacs);
       if (data.settings) setSettings(data.settings);
       render();
       markDirty();
@@ -801,7 +1028,7 @@ function exportCsv() {
 // ---------- 事件 ----------
 document.addEventListener('click', (e) => {
   // 面板重绘前先同步输入框，避免丢字
-  const sync = () => { if (s) ['date', 'time', 'note', 'custom'].forEach((f) => { const el = $('panel').querySelector(`[data-f="${f}"]`); if (el) s[f] = el.value; }); };
+  const sync = () => { if (s) ['date', 'time', 'note', 'custom', 'name', 'dueDate'].forEach((f) => { const el = $('panel').querySelector(`[data-f="${f}"]`); if (el) s[f] = el.value; }); };
   sync();
   const chip = e.target.closest('.chip[data-k]');
   if (chip) {
@@ -830,6 +1057,12 @@ document.addEventListener('click', (e) => {
     return render();
   }
   if (act === 'today') { day = dateStr(0); return render(); }
+  if (act === 'vac') return openVacPanel(btn.dataset.id);
+  if (act === 'addVac') return openVacPanel(null);
+  if (act === 'saveVac') return saveVac();
+  if (act === 'unmarkVac') return unmarkVac();
+  if (act === 'delVac') return delVac();
+  if (act === 'vacToggle') { vacOpen[arg] = !vacOpen[arg]; return render(); }
   if (act === 'saveMetric') return saveMetric();
   if (act === 'saveSettings') return saveSettings();
   if (act === 'exportJson') return exportJson();
