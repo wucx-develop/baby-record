@@ -225,9 +225,7 @@ function mergeState(localRecs, localDel, localSettings, remote, now, localVac) {
   }));
   const records = [];
   Object.keys(byId).forEach((id) => { if (!((deleted[id] || '') > recTime(byId[id]))) records.push(byId[id]); });
-  // 删除标记保留一年，之后清理
-  const cutoff = new Date(now - 365 * 86400000).toISOString();
-  Object.keys(deleted).forEach((id) => { if (deleted[id] < cutoff) delete deleted[id]; });
+  // 删除标记一直保留（疫苗等数据要用好几年，清理掉会让很久没上线的旧设备把已删内容传回来）
   const vacById = {};
   (localVac || []).forEach((v) => { if (v && v.id) vacById[v.id] = v; });
   (Array.isArray(remote.vaccines) ? remote.vaccines : []).forEach((v) => {
